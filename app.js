@@ -1,7 +1,7 @@
 'use strict';
 /* The Snack Tab — everything stays on this phone, encrypted with the mobile number + passcode. */
 (() => {
-  const VERSION = '2.2.0';
+  const VERSION = '2.3.0';
   const VAULT_KEY = 'stocktracker.vault.v1';
   const LOCK_KEY = 'stocktracker.lockout.v1';
   const ITER = 600000;
@@ -14,6 +14,11 @@
     { name: 'Red Bull', size: '250mL', price: 300, color: '#4F93E0' },
     { name: 'Monster Mango Loco', size: '500mL', price: 450, color: '#2FBFAE' },
   ];
+  // Access codes for setting up a new copy. Only SHA-256 hashes are kept here; value = last day of access (inclusive), or null = no end date.
+  const ACCESS = {
+    'cf7185ac2f312493a31943a9cfd5c6ecf4f6ea4e22990ffb8e4d33c58439a4db': '2027-01-07', // guest pass
+    '567d8d488b5439c8f38ce0de95444e33b506df3f1f91264a43f7eb3149d8ec9c': null,         // owner
+  };
   const TITLES = { sell: 'Sell', tabs: 'Tabs', money: 'Overview', history: 'History', change: 'Change' };
 
   /* ---------- helpers ---------- */
@@ -111,6 +116,15 @@
   let histLimit = 40;
   let saveChain = Promise.resolve();
 
+  const normCode = (c) => String(c).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  async function checkCode(code) {
+    const hash = b64hex(await crypto.subtle.digest('SHA-256', te.encode('snacktab|' + normCode(code))));
+    return Object.prototype.hasOwnProperty.call(ACCESS, hash) ? { until: ACCESS[hash] } : null;
+  }
+  const b64hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const accessEnd = (until) => new Date(until + 'T23:59:59.999').getTime();
+  const accessOver = () => !!(S && S.settings.accessUntil && Date.now() > accessEnd(S.settings.accessUntil));
+  const niceDate = (until) => new Date(until + 'T12:00:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'long', year: 'numeric' });
   function freshState() {
     return { v: 1, created: Date.now(), drinks: SEED.map((d) => ({ id: uid(), ...d, archived: false })), tabs: [], log: [], settings: { autoLock: 15, lastBackup: 0 } };
   }
@@ -200,6 +214,7 @@
     const app = $('#app'); const y = window.scrollY;
     clearInterval(lockTimer);
     if (!S) { app.replaceChildren(readVault() ? unlockScreen() : setupScreen()); window.scrollTo(0, 0); return; }
+    if (accessOver()) { closeAllSheets(); app.replaceChildren(endedScreen()); window.scrollTo(0, 0); return; }
     const st = stats();
     app.replaceChildren(
       h('header', { class: 'top' }, h('div', { class: 'top-in' }, h('h1', null, TITLES[view]),
@@ -703,6 +718,7 @@
       h('div', { class: 'sep' }),
       h('button', { class: 'btn wide', onclick: () => { close(); lockNow(); } }, 'Lock now'),
       h('button', { class: 'btn danger wide', onclick: () => { close(); eraseSheet(); } }, 'Erase everything'),
+      S.settings.accessUntil ? h('p', { class: 'small' }, 'Access until ' + niceDate(S.settings.accessUntil) + '.') : null,
       h('p', { class: 'small' }, 'The Snack Tab v' + VERSION + '. Your data is stored only on this phone, encrypted. Nothing is sent anywhere.')));
   }
   const FORTNIGHT = 14 * 86400000;
@@ -897,13 +913,26 @@
         h('div', { class: 'lock-links' },
           h('button', { class: 'btn ghost', onclick: () => ask('Forgot your passcode?', 'There’s no way to recover it — the data is encrypted with it. You can erase the app and restore from a backup file if you have one.', 'Erase and start again', true).then((ok) => { if (ok) eraseSheet(); }) }, 'Forgot passcode?'))));
   }
+  function endedScreen() {
+    return h('div', { class: 'lock' }, hero('Access ended'),
+      h('div', { class: 'lock-body' },
+        h('div', { class: 'lock-card' },
+          h('p', null, 'Your access to The Snack Tab ended on ' + niceDate(S.settings.accessUntil) + '.'),
+          h('p', { class: 'small' }, 'You can still save a backup of your records before you go.'),
+          h('button', { class: 'btn primary wide', onclick: exportBackup }, 'Back up my records'),
+          h('button', { class: 'btn wide', onclick: lockNow }, 'Lock'))));
+  }
   function setupScreen() {
     const num = h('input', { class: 'input', type: 'tel', autocomplete: 'tel', inputMode: 'tel', placeholder: 'e.g. 0412 345 678' });
     const pass = h('input', { class: 'input', type: 'password', inputMode: 'numeric', autocomplete: 'off', placeholder: 'At least 6 digits' });
     const pass2 = h('input', { class: 'input', type: 'password', inputMode: 'numeric', autocomplete: 'off', placeholder: 'Type it again' });
+    const code = h('input', { class: 'input', autocomplete: 'off', autocapitalize: 'characters', spellcheck: false, placeholder: 'SNACK-XXXXXX' });
     const err = h('p', { class: 'err' });
     const btn = h('button', { class: 'btn primary wide' }, 'Create my tracker');
     const go = async () => {
+      const access = code.value.trim() ? await checkCode(code.value) : null;
+      if (!access) { err.textContent = code.value.trim() ? 'That access code isn’t valid.' : 'Enter the access code you were given.'; return; }
+      if (access.until && Date.now() > accessEnd(access.until)) { err.textContent = 'That access code ended on ' + niceDate(access.until) + '.'; return; }
       const n = normNumber(num.value);
       if (n.length < 8) { err.textContent = 'Enter your mobile number.'; return; }
       if (pass.value.length < 6) { err.textContent = 'Passcode needs at least 6 digits.'; return; }
@@ -911,17 +940,17 @@
       btn.disabled = true; btn.textContent = 'Setting up…';
       const salt = crypto.getRandomValues(new Uint8Array(16));
       session = { key: await deriveKey(n, pass.value, salt, ITER), salt, iter: ITER };
-      S = freshState(); save(); await saveChain;
+      S = freshState(); S.settings.accessUntil = access.until || null; save(); await saveChain;
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
       view = 'sell'; render(true); keepSession();
-      toast('All set! Tap a product each time one sells.');
+      toast(access.until ? 'All set! Access until ' + niceDate(access.until) + '.' : 'All set! Tap a product each time one sells.');
     };
     btn.addEventListener('click', go); pass2.addEventListener('keydown', onEnter(go));
     return h('div', { class: 'lock' }, hero('Track products sold, tabs and the kitty.'),
       h('div', { class: 'lock-body' },
         h('div', { class: 'lock-card' },
           h('p', { class: 'small' }, 'Set up your lock. You’ll need both your mobile number and passcode to open the app. Everything stays on this phone, encrypted.'),
-          field('Mobile number', num), field('Create a passcode', pass), field('Confirm passcode', pass2), err, btn),
+          field('Access code', code), field('Mobile number', num), field('Create a passcode', pass), field('Confirm passcode', pass2), err, btn),
         h('div', { class: 'lock-links' }, h('button', { class: 'btn ghost', onclick: () => pickBackup(true) }, 'Restore from a backup file'))));
   }
 
