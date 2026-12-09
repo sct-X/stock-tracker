@@ -1,9 +1,13 @@
 'use strict';
-/* The Snack Tab — everything stays on this phone, encrypted with the mobile number + passcode. */
+/* The Snack Tab — kept on this phone, encrypted with the mobile number + passcode.
+   A shared tracker also syncs with the Snack Tab server so several people use the same records. */
 (() => {
-  const VERSION = '2.3.0';
+  const VERSION = '3.0.0';
   const VAULT_KEY = 'stocktracker.vault.v1';
   const LOCK_KEY = 'stocktracker.lockout.v1';
+  const SHARED_KEY = 'snacktab.shared';     // '1' when this phone's vault is a shared tracker (readable while locked)
+  const API = 'https://snack-tab-api.vercel.app/api/rpc';
+  const APP_URL = 'https://sct-x.github.io/stock-tracker/';
   const ITER = 600000;
   const COLORS = ['#E2553A', '#4A3A33', '#5DBB63', '#F59A3C', '#4F93E0', '#2FBFAE', '#9B7BE0', '#F08BB0', '#F5C93C', '#B07A4F'];
   const SEED = [
@@ -136,13 +140,123 @@
     for (const dr of d.drinks) if (OLD[dr.color]) dr.color = OLD[dr.color];
     return d;
   }
-  function save() {
+  function save(fromSync) {
     if (!S || !session) return;
     const json = JSON.stringify(S), sess = session;
     saveChain = saveChain.then(async () => {
       const vault = await seal(sess, json);
       localStorage.setItem(VAULT_KEY, JSON.stringify(vault));
     }).catch((e) => toast('Could not save: ' + (e && e.message || e)));
+    if (!fromSync) syncSoon();
+  }
+
+  /* ---------- shared tracker: server calls + sync ---------- */
+  const shared = () => !!(S && S.sync && S.sync.token);
+  async function api(action, body, token) {
+    let res;
+    try {
+      res = await fetch(API, { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) }, body: JSON.stringify({ ...body, action }) });
+    } catch { const e = new Error('No connection. Try again when you’re online.'); e.code = 'offline'; throw e; }
+    let j = {}; try { j = await res.json(); } catch { /* not JSON */ }
+    if (!res.ok) { const e = new Error(j.message || 'The server didn’t answer. Try again.'); e.code = j.error || 'http'; e.until = j.until; throw e; }
+    return j;
+  }
+  // Every product, tab and entry is one record; S.sync.base holds what the server last had for each.
+  const recKey = (kind, id) => kind + ':' + id;
+  function recordsOf() {
+    const m = new Map();
+    S.drinks.forEach((d, i) => m.set(recKey('drink', d.id), JSON.stringify({ ...d, ord: i })));
+    for (const t of S.tabs) m.set(recKey('tab', t.id), JSON.stringify(t));
+    for (const e of S.log) m.set(recKey('entry', e.id), JSON.stringify(e));
+    return m;
+  }
+  function applyRemote(records) {
+    const sy = S.sync; let cur = recordsOf(); let changed = false, reorder = false; const applied = [];
+    const LIST = { drink: S.drinks, tab: S.tabs, entry: S.log };
+    for (const r of records) {
+      const k = recKey(r.kind, r.id);
+      if (cur.has(k) ? cur.get(k) !== sy.base[k] : k in sy.base) continue;   // changed here too: this phone's version goes up next
+      const list = LIST[r.kind]; const i = list.findIndex((x) => x.id === r.id);
+      if (r.deleted) { if (i >= 0) { list.splice(i, 1); changed = true; } delete sy.base[k]; continue; }
+      const data = { ...r.data, id: r.id };
+      if (r.kind === 'drink') reorder = true; else delete data.ord;
+      if (i >= 0) { if (JSON.stringify(list[i]) !== JSON.stringify(data)) { for (const key of Object.keys(list[i])) if (!(key in data)) delete list[i][key]; Object.assign(list[i], data); changed = true; } }
+      else { list.push(data); changed = true; }
+      applied.push(k);
+    }
+    if (reorder) {
+      const idx = new Map(S.drinks.map((d, i) => [d, i]));
+      S.drinks.sort((a, b) => (a.ord ?? idx.get(a)) - (b.ord ?? idx.get(b)) || idx.get(a) - idx.get(b));
+    }
+    if (applied.length) { cur = recordsOf(); for (const k of applied) if (cur.has(k)) sy.base[k] = cur.get(k); }
+    return changed;
+  }
+  let syncTimer = 0, syncing = null, syncAgain = false, syncState = 'ok', pendingRender = false;
+  function syncSoon(delay = 500) { if (!shared()) return; clearTimeout(syncTimer); syncTimer = setTimeout(() => syncNow(), delay); }
+  function pendingCount() {
+    if (!shared()) return 0;
+    const cur = recordsOf(), base = S.sync.base; let n = 0;
+    for (const [k, v] of cur) if (base[k] !== v) n++;
+    for (const k in base) if (!cur.has(k)) n++;
+    return n;
+  }
+  function syncNow() {
+    if (!shared()) return Promise.resolve();
+    if (syncing) { syncAgain = true; return syncing; }
+    syncing = (async () => {
+      const before = syncState; let changed = false;
+      try {
+        do {
+          syncAgain = false;
+          const sy = S.sync; const cur = recordsOf(); const keys = [];
+          for (const [k, v] of cur) if (sy.base[k] !== v) keys.push(k);
+          for (const k in sy.base) if (!cur.has(k)) keys.push(k);
+          const batch = keys.slice(0, 400);
+          const changes = batch.map((k) => { const [kind, id] = [k.slice(0, k.indexOf(':')), k.slice(k.indexOf(':') + 1)]; return cur.has(k) ? { kind, id, data: JSON.parse(cur.get(k)) } : { kind, id, deleted: true }; });
+          const r = await api('sync', { since: sy.seq || 0, changes }, sy.token);
+          if (!S || S.sync !== sy) return;                       // locked or signed out meanwhile
+          for (const k of batch) { if (cur.has(k)) sy.base[k] = cur.get(k); else delete sy.base[k]; }
+          if (applyRemote(r.records)) changed = true;
+          sy.seq = r.seq; sy.me = r.me; sy.lastSync = Date.now();
+          S.settings.accessUntil = r.me.until || null;
+          if (keys.length > batch.length) syncAgain = true;
+          save(true);
+        } while (syncAgain && S && S.sync);
+        syncState = 'ok';
+      } catch (e) {
+        if (e.code === 'signed_out') return signedOut(e.message);
+        if (e.code === 'ended' && S) { S.settings.accessUntil = e.until || S.settings.accessUntil; save(true); changed = true; }
+        syncState = e.code === 'offline' ? 'offline' : 'error';
+      } finally { syncing = null; }
+      if (changed || before !== syncState || pendingRender) safeRender();
+    })();
+    return syncing;
+  }
+  // Re-draw after a sync without yanking a half-typed search or an open sheet.
+  function safeRender() {
+    if (!S) return;
+    const a = document.activeElement;
+    if (document.querySelector('.sheet-back') || (a && a.matches('input, select, textarea'))) { pendingRender = true; return; }
+    pendingRender = false; render();
+  }
+  function wipeLocal() {
+    localStorage.removeItem(VAULT_KEY); localStorage.removeItem(LOCK_KEY); localStorage.removeItem(SHARED_KEY);
+    session = null; S = null; chargeTo = null; view = 'sell'; forgetSession();
+  }
+  function signedOut(msg) {
+    wipeLocal(); closeAllSheets(); render(true);
+    openSheet('Signed out', h('div', { class: 'stack' }, h('p', { class: 'small' }, (msg || 'You’ve been signed out of the shared tracker.') + ' Sign in again, or ask the owner for a new invite code.')));
+  }
+  // After signing in or joining: a fresh local copy, encrypted with this number + passcode, filled from the server.
+  async function startShared(phone, pass, res) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    session = { key: await deriveKey(phone, pass, salt, ITER), salt, iter: ITER };
+    S = { v: 1, created: Date.now(), drinks: [], tabs: [], log: [], settings: { autoLock: 15, lastBackup: 0, accessUntil: res.me.until || null }, sync: { token: res.token, me: res.me, seq: 0, base: {} } };
+    localStorage.setItem(SHARED_KEY, '1'); localStorage.removeItem(LOCK_KEY);
+    save(true); await saveChain;
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    view = 'sell'; render(true); keepSession();
+    await syncNow();
   }
 
   const drinkById = (id) => S.drinks.find((d) => d.id === id);
@@ -216,12 +330,16 @@
     if (!S) { app.replaceChildren(readVault() ? unlockScreen() : setupScreen()); window.scrollTo(0, 0); return; }
     if (accessOver()) { closeAllSheets(); app.replaceChildren(endedScreen()); window.scrollTo(0, 0); return; }
     const st = stats();
+    pendingRender = false;
+    const waiting = shared() && syncState !== 'ok' ? pendingCount() : 0;
+    const banner = waiting ? h('div', { class: 'nudge sync-note' }, h('span', { class: 'grow' }, (syncState === 'offline' ? 'Offline. ' : 'Not synced yet. ') + waiting + (waiting === 1 ? ' change' : ' changes') + ' will be sent when you’re back online.'),
+      h('button', { class: 'mini', onclick: () => syncNow() }, 'Retry')) : null;
     app.replaceChildren(
       h('header', { class: 'top' }, h('div', { class: 'top-in' }, h('h1', null, TITLES[view]),
         h('div', { class: 'top-actions' },
           h('button', { class: 'icon-btn', onclick: lockNow, 'aria-label': 'Lock' }, icon('lock')),
           h('button', { class: 'icon-btn', onclick: openSettings, 'aria-label': 'Settings' }, icon('gear'))))),
-      h('main', { class: 'main' }, VIEWS[view](st)),
+      h('main', { class: 'main' }, banner, VIEWS[view](st)),
       h('nav', { class: 'tabbar' }, [['money', 'Overview', 'wallet'], ['sell', 'Sell', 'can'], ['tabs', 'Tabs', 'people'], ['change', 'Change', 'coins'], ['history', 'History', 'clock']].map(([v, label, ic]) =>
         h('button', { class: view === v ? 'on' : '', onclick: () => { view = v; histLimit = 40; render(true); } }, icon(ic), label))));
     window.scrollTo(0, resetScroll ? 0 : y);
@@ -707,10 +825,36 @@
       [[0, 'As soon as I leave the app'], [1, 'After 1 minute away'], [5, 'After 5 minutes away'], [15, 'After 15 minutes away'], [60, 'After 1 hour away'], [1440, 'After 24 hours away']].map(([v, l]) =>
         h('option', { value: String(v), selected: S.settings.autoLock === v }, l)));
     const last = S.settings.lastBackup ? when(S.settings.lastBackup) : 'never';
+    if (shared()) {
+      const me = S.sync.me; const waiting = pendingCount();
+      const status = h('p', { class: 'small' });
+      const drawStatus = () => { status.textContent = (S && S.sync ? (S.sync.lastSync ? 'Last synced ' + when(S.sync.lastSync).toLowerCase() + '.' : 'Not synced yet.') : '') + (waiting ? ' ' + waiting + ' change(s) waiting to send.' : ''); };
+      drawStatus();
+      openSheet('Settings', (close) => h('div', { class: 'stack' },
+        h('div', { class: 'who' }, h('b', null, me.tracker.name), h('span', { class: 'small' }, 'Shared tracker · signed in as ' + me.name + (me.role === 'owner' ? ' (owner)' : ''))),
+        me.role === 'owner' ? h('button', { class: 'btn primary wide', onclick: () => { close(); peopleSheet(); } }, 'People who can use it') : null,
+        field('Lock the app', sel),
+        h('button', { class: 'btn wide', onclick: () => { close(); manageDrinks(); } }, 'Edit stock'),
+        h('button', { class: 'btn wide', onclick: () => { close(); sharedPasscode(); } }, 'Change passcode'),
+        h('div', { class: 'sep' }),
+        h('button', { class: 'btn wide', onclick: async () => { await syncNow(); drawStatus(); toast(syncState === 'ok' ? 'Up to date' : 'Couldn’t reach the server'); } }, 'Sync now'),
+        status,
+        h('button', { class: 'btn wide', onclick: exportBackup }, 'Save a copy (backup file)'),
+        h('div', { class: 'sep' }),
+        h('button', { class: 'btn wide', onclick: () => { close(); lockNow(); } }, 'Lock now'),
+        h('button', { class: 'btn danger wide', onclick: () => { close(); signOutSheet(); } }, 'Sign out of this phone'),
+        S.settings.accessUntil ? h('p', { class: 'small' }, 'Access until ' + niceDate(S.settings.accessUntil) + '.') : null,
+        h('p', { class: 'small' }, 'The Snack Tab v' + VERSION + '. Records are kept in the shared tracker (stored in Sydney) and on this phone, encrypted with your number + passcode.')));
+      return;
+    }
     openSheet('Settings', (close) => h('div', { class: 'stack' },
       field('Lock the app', sel),
       h('button', { class: 'btn wide', onclick: () => { close(); manageDrinks(); } }, 'Edit stock'),
       h('button', { class: 'btn wide', onclick: () => { close(); changeCreds(); } }, 'Change number or passcode'),
+      h('div', { class: 'sep' }),
+      h('button', { class: 'btn primary wide', onclick: () => { close(); shareSheet(); } }, 'Share with other people'),
+      h('p', { class: 'small' }, 'Puts these records in a shared tracker so the people you invite can sell and see the same totals on their phones.'),
+      h('button', { class: 'btn wide', onclick: () => { close(); joinSheet(true); } }, 'Join someone’s shared tracker'),
       h('div', { class: 'sep' }),
       h('button', { class: 'btn primary wide', onclick: exportBackup }, 'Back up now'),
       h('p', { class: 'small' }, 'Last backup: ' + last + '. Save it to Files or iCloud Drive. If you delete the app from your Home Screen, a backup is the only way to get your data back. The backup is encrypted with your number + passcode.'),
@@ -721,8 +865,173 @@
       S.settings.accessUntil ? h('p', { class: 'small' }, 'Access until ' + niceDate(S.settings.accessUntil) + '.') : null,
       h('p', { class: 'small' }, 'The Snack Tab v' + VERSION + '. Your data is stored only on this phone, encrypted. Nothing is sent anywhere.')));
   }
+
+  /* ---------- shared tracker: share, join, sign in, people ---------- */
+  function busyBtn(label, run) {
+    const btn = h('button', { class: 'btn primary wide' }, label);
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true; btn.textContent = 'Working…';
+      try { await run(); } finally { btn.disabled = false; btn.textContent = label; }
+    });
+    return btn;
+  }
+  const telInput = (ph) => h('input', { class: 'input', type: 'tel', autocomplete: 'tel', inputMode: 'tel', placeholder: ph || 'Mobile number' });
+  const passInput = (ph) => h('input', { class: 'input', type: 'password', inputMode: 'numeric', autocomplete: 'off', placeholder: ph || 'Passcode' });
+  // Local tracker → shared tracker (owner). Uses the same number + passcode as now.
+  function shareSheet() {
+    const code = h('input', { class: 'input', autocomplete: 'off', autocapitalize: 'characters', spellcheck: false, placeholder: 'OWNER-…' });
+    const tname = h('input', { class: 'input', value: 'The Snack Tab', autocomplete: 'off', maxLength: 40 });
+    const name = h('input', { class: 'input', placeholder: 'e.g. Bella', autocomplete: 'off', autocapitalize: 'words', maxLength: 40 });
+    const num = telInput(), pass = passInput();
+    const err = h('p', { class: 'err' });
+    openSheet('Share with other people', (close) => h('div', { class: 'stack' },
+      h('p', { class: 'small' }, 'Everything in the app now is uploaded to a new shared tracker, and you become its owner. Then add people in Settings → People. They’ll see and change the same records.'),
+      field('Owner code', code), field('Tracker name', tname), field('Your name', name),
+      h('p', { class: 'small' }, 'Confirm your current mobile number and passcode. You’ll keep using them to sign in.'),
+      field('Mobile number', num), field('Passcode', pass), err,
+      busyBtn('Share my tracker', async () => {
+        err.textContent = '';
+        const n = normNumber(num.value);
+        if (!name.value.trim()) { err.textContent = 'Enter your name.'; return; }
+        try { await unseal(await deriveKey(n, pass.value, session.salt, session.iter), readVault()); } catch { err.textContent = 'That mobile number + passcode didn’t match.'; return; }
+        let res; try { res = await api('create', { ownerCode: code.value, trackerName: tname.value, name: name.value, phone: n, passcode: pass.value }); } catch (e) { err.textContent = e.message; return; }
+        S.sync = { token: res.token, me: res.me, seq: 0, base: {} };
+        localStorage.setItem(SHARED_KEY, '1');
+        save(true); await saveChain;
+        close(); toast('Uploading your records…');
+        await syncNow();
+        render(true);
+        toast(syncState === 'ok' ? 'Shared! Add people in Settings → People.' : 'Shared. Some records are still uploading.');
+      })));
+  }
+  // Join with an invite code (new phone, or replacing this phone's own records).
+  function joinSheet(replacing) {
+    const num = telInput(), code = h('input', { class: 'input', autocomplete: 'off', autocapitalize: 'characters', spellcheck: false, placeholder: 'ABCD-EFGH' });
+    const pass = passInput('At least 6 digits'), pass2 = passInput('Type it again');
+    const err = h('p', { class: 'err' });
+    openSheet('Join a shared tracker', (close) => h('div', { class: 'stack' },
+      h('p', { class: 'small' }, 'Use the mobile number the owner added you with and the invite code they gave you. Then create your passcode.' + (replacing ? ' This replaces the records on this phone, so back them up first if you need them.' : '')),
+      field('Mobile number', num), field('Invite code', code), field('Create a passcode', pass), field('Confirm passcode', pass2), err,
+      busyBtn('Join', async () => {
+        err.textContent = '';
+        const n = normNumber(num.value);
+        if (n.length < 8) { err.textContent = 'Enter your mobile number.'; return; }
+        if (pass.value.length < 6) { err.textContent = 'Passcode needs at least 6 digits.'; return; }
+        if (pass.value !== pass2.value) { err.textContent = 'Passcodes don’t match.'; return; }
+        if (replacing && !(await ask('Replace this phone’s records?', 'The records on this phone are swapped for the shared tracker’s.', 'Replace', true))) return;
+        let res; try { res = await api('join', { phone: n, invite: code.value, passcode: pass.value }); } catch (e) { err.textContent = e.message; return; }
+        closeAllSheets(); wipeLocal();
+        await startShared(n, pass.value, res);
+        toast('Welcome, ' + res.me.name + '!');
+      })));
+  }
+  function signInSheet() {
+    const num = telInput(), pass = passInput();
+    const err = h('p', { class: 'err' });
+    openSheet('Sign in to a shared tracker', (close) => {
+      const btn = busyBtn('Sign in', async () => {
+        err.textContent = '';
+        const n = normNumber(num.value);
+        if (n.length < 8 || !pass.value) { err.textContent = 'Enter your mobile number and passcode.'; return; }
+        let res; try { res = await api('login', { phone: n, passcode: pass.value }); } catch (e) { err.textContent = e.message; return; }
+        close(); wipeLocal();
+        await startShared(n, pass.value, res);
+        toast('Signed in');
+      });
+      pass.addEventListener('keydown', onEnter(() => btn.click()));
+      return h('div', { class: 'stack' }, h('p', { class: 'small' }, 'For people already in a shared tracker, e.g. on a new phone.'), field('Mobile number', num), field('Passcode', pass), err, btn,
+        h('p', { class: 'small' }, 'Forgot your passcode? Ask the owner for a new invite code and use Join instead.'));
+    });
+  }
+  function sharedPasscode() {
+    const cur = passInput('Current passcode'), np = passInput('At least 6 digits'), np2 = passInput('Type it again');
+    const err = h('p', { class: 'err' });
+    openSheet('Change passcode', (close) => h('div', { class: 'stack' },
+      field('Current passcode', cur), field('New passcode', np), field('Confirm new passcode', np2), err,
+      busyBtn('Save', async () => {
+        err.textContent = '';
+        if (np.value.length < 6) { err.textContent = 'New passcode needs at least 6 digits.'; return; }
+        if (np.value !== np2.value) { err.textContent = 'New passcodes don’t match.'; return; }
+        try { await api('passcode', { old: cur.value, new: np.value }, S.sync.token); } catch (e) { err.textContent = e.message; return; }
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        session = { key: await deriveKey(normNumber(S.sync.me.phone), np.value, salt, ITER), salt, iter: ITER };
+        save(true); await saveChain; keepSession(); close(); toast('Passcode updated. Your other phones are signed out.');
+      })));
+  }
+  function signOutSheet() {
+    const waiting = pendingCount();
+    openSheet('Sign out of this phone?', (close) => h('div', { class: 'stack' },
+      h('p', { class: 'small' }, 'The shared records stay on the server for everyone else. This phone’s copy is removed; sign in again any time.'),
+      waiting ? h('p', { class: 'err' }, waiting + (waiting === 1 ? ' change hasn’t' : ' changes haven’t') + ' reached the server yet and will be lost. Sync first if you can.') : null,
+      busyBtn('Sign out', async () => {
+        const token = S && S.sync && S.sync.token;
+        try { if (token) await api('logout', {}, token); } catch { /* offline: the server session just expires unused */ }
+        close(); wipeLocal(); render(true); toast('Signed out');
+      }),
+      h('button', { class: 'btn wide ghost', onclick: close }, 'Cancel')));
+  }
+  const fmtPhone = (p) => String(p).replace(/^(\d{4})(\d{3})(\d+)$/, '$1 $2 $3');
+  function inviteText(name, phone, code) {
+    return 'Hi ' + name + ', you can now use The Snack Tab.\n\n1. Open ' + APP_URL + ' in Safari on your iPhone.\n2. Tap Share → Add to Home Screen, then open it from your Home Screen.\n3. Tap “Join with an invite code”.\n   Mobile: ' + fmtPhone(phone) + '\n   Invite code: ' + code + '\n\nThe code works once and lasts 14 days.';
+  }
+  function showInvite(name, phone, code) {
+    const text = inviteText(name, phone, code);
+    openSheet('Invite code for ' + name, (close) => h('div', { class: 'stack' },
+      h('div', { class: 'invite-code' }, code),
+      h('p', { class: 'small' }, 'Send this to ' + name + '. They join with their mobile number (' + fmtPhone(phone) + ') and this code, then make their own passcode. It works once and lasts 14 days.'),
+      h('button', { class: 'btn primary wide', onclick: async () => {
+        if (navigator.share) { try { await navigator.share({ text }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
+        try { await navigator.clipboard.writeText(text); toast('Copied. Paste it into a message.'); } catch { toast('Couldn’t copy. Write the code down instead.'); }
+      } }, 'Send instructions'),
+      h('button', { class: 'btn wide ghost', onclick: close }, 'Done')));
+  }
+  async function peopleSheet() {
+    const box = h('div', { class: 'stack' }, h('p', { class: 'small' }, 'Loading…'));
+    const close = openSheet('People who can use it', box);
+    let list; try { list = (await api('members', {}, S.sync.token)).members; } catch (e) { box.replaceChildren(h('p', { class: 'err' }, e.message)); return; }
+    const status = (m) => m.role === 'owner' ? 'Owner' : [!m.joined ? 'Invited, hasn’t joined' : 'Joined', m.until ? 'until ' + niceDate(m.until) : 'no end date'].join(' · ');
+    box.replaceChildren(
+      h('button', { class: 'btn primary wide', onclick: () => { close(); addPersonSheet(); } }, '+ Add a person'),
+      h('div', { class: 'list' }, list.map((m) => h('button', { class: 'li', onclick: () => { if (m.role !== 'owner') { close(); personSheet(m); } } },
+        h('span', { class: 'grow' }, h('span', { class: 't' }, m.name), h('span', { class: 's' }, fmtPhone(m.phone) + ' · ' + status(m))),
+        m.role === 'owner' ? null : h('span', { class: 'mini' }, 'Edit')))),
+      h('p', { class: 'small' }, 'People you add can sell, record payments and see every record. Only you can add or remove people. Access stops at the end of their end date (Sydney time), even if their phone’s date is changed.'));
+  }
+  function personForm(m, onSave) {
+    const name = h('input', { class: 'input', value: m ? m.name : '', placeholder: 'e.g. Casey', autocomplete: 'off', autocapitalize: 'words', maxLength: 40 });
+    const num = telInput('e.g. 0412 345 678'); if (m) { num.value = fmtPhone(m.phone); num.disabled = true; }
+    const until = h('input', { class: 'input', type: 'date', value: m && m.until ? String(m.until).slice(0, 10) : '' });
+    const err = h('p', { class: 'err' });
+    return { nodes: [field('Name', name), field('Mobile number', num), field('Access until (leave empty for no end)', until), err],
+      run: async () => {
+        err.textContent = '';
+        if (!name.value.trim()) { err.textContent = 'Enter their name.'; return; }
+        if (!m && normNumber(num.value).length < 8) { err.textContent = 'Enter their mobile number.'; return; }
+        try { await onSave({ name: name.value, phone: normNumber(num.value), until: until.value || null }); } catch (e) { err.textContent = e.message; }
+      } };
+  }
+  function addPersonSheet() {
+    const f = personForm(null, async (v) => {
+      const r = await api('addMember', v, S.sync.token);
+      closeAllSheets(); showInvite(v.name.trim(), v.phone, r.invite);
+    });
+    openSheet('Add a person', h('div', { class: 'stack' }, ...f.nodes, busyBtn('Add and get invite code', f.run)));
+  }
+  function personSheet(m) {
+    const f = personForm(m, async (v) => { await api('updateMember', { id: m.id, name: v.name, until: v.until }, S.sync.token); closeAllSheets(); toast('Saved'); peopleSheet(); });
+    openSheet(m.name, (close) => h('div', { class: 'stack' }, ...f.nodes, busyBtn('Save', f.run),
+      h('button', { class: 'btn wide', onclick: async () => {
+        try { const r = await api('invite', { id: m.id }, S.sync.token); close(); showInvite(m.name, m.phone, r.invite); } catch (e) { toast(e.message); }
+      } }, m.joined ? 'New invite code (new phone or forgot passcode)' : 'New invite code'),
+      h('button', { class: 'btn danger wide', onclick: async () => {
+        close();
+        if (!(await ask('Remove ' + m.name + '?', 'They’re signed out straight away and can’t see the tracker any more. Their past sales stay in History.', 'Remove', true))) return;
+        try { await api('removeMember', { id: m.id }, S.sync.token); toast(m.name + ' removed'); peopleSheet(); } catch (e) { toast(e.message); }
+      } }, 'Remove ' + m.name)));
+  }
   const FORTNIGHT = 14 * 86400000;
-  const backupDue = () => S.log.length > 0 && Date.now() - Math.max(S.settings.lastBackup || 0, S.created || 0) > FORTNIGHT;
+  const backupDue = () => !shared() && S.log.length > 0 && Date.now() - Math.max(S.settings.lastBackup || 0, S.created || 0) > FORTNIGHT;
   function backupReminder() {
     // Shown at most once every 2 weeks, whatever she taps.
     if (!S || !backupDue() || Date.now() - (S.settings.lastReminder || 0) < FORTNIGHT) return;
@@ -736,7 +1045,8 @@
   }
   async function exportBackup() {
     await saveChain;
-    const text = localStorage.getItem(VAULT_KEY);
+    // A shared tracker's copy leaves out the sign-in, so the file restores as a phone-only tracker.
+    const text = shared() ? JSON.stringify(await seal(session, JSON.stringify({ ...S, sync: undefined }))) : localStorage.getItem(VAULT_KEY);
     if (!text) return;
     const d = new Date(); const pad = (n) => String(n).padStart(2, '0');
     const name = 'snack-tab-backup-' + d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '.json';
@@ -761,7 +1071,7 @@
         const key = await deriveKey(num, pass, unb64(vault.salt), vault.iter);
         let data; try { data = await unseal(key, vault); } catch { return 'That number + passcode doesn’t open this backup.'; }
         if (atSetup) {
-          localStorage.setItem(VAULT_KEY, JSON.stringify(vault));
+          localStorage.setItem(VAULT_KEY, JSON.stringify(vault)); localStorage.removeItem(SHARED_KEY);
           session = { key, salt: unb64(vault.salt), iter: vault.iter }; S = migrate(data); view = 'sell'; render(true); keepSession();
           toast('Backup restored');
           return null;
@@ -866,6 +1176,7 @@
     } catch { session = null; S = null; await forgetSession(); }
   }
   function lockNow() {
+    if (shared()) syncNow();   // sends what's waiting; the request is built before S is cleared
     forgetSession();
     session = null; S = null; chargeTo = null; view = 'sell';
     closeAllSheets(); $('#toast-root').replaceChildren(); render(true);
@@ -896,7 +1207,7 @@
         session = { key, salt, iter: vault.iter }; S = migrate(data); view = 'sell';
         if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
         render(true); keepSession();
-        backupReminder();
+        backupReminder(); syncNow();
       } catch {
         const lk = getLockout(); lk.fails += 1;
         if (lk.fails >= 5) lk.until = Date.now() + Math.min(3600000, 30000 * 2 ** (lk.fails - 5));
@@ -911,15 +1222,18 @@
       h('div', { class: 'lock-body' },
         h('div', { class: 'lock-card' }, field('Mobile number', num), field('Passcode', pass), err, btn),
         h('div', { class: 'lock-links' },
-          h('button', { class: 'btn ghost', onclick: () => ask('Forgot your passcode?', 'There’s no way to recover it — the data is encrypted with it. You can erase the app and restore from a backup file if you have one.', 'Erase and start again', true).then((ok) => { if (ok) eraseSheet(); }) }, 'Forgot passcode?'))));
+          localStorage.getItem(SHARED_KEY)
+            ? h('button', { class: 'btn ghost', onclick: () => ask('Forgot your passcode?', 'Ask the owner for a new invite code. Then remove this phone’s copy and join again with the code. The shared records are safe on the server.', 'Remove this phone’s copy', true).then((ok) => { if (ok) { wipeLocal(); render(true); joinSheet(false); } }) }, 'Forgot passcode?')
+            : h('button', { class: 'btn ghost', onclick: () => ask('Forgot your passcode?', 'There’s no way to recover it — the data is encrypted with it. You can erase the app and restore from a backup file if you have one.', 'Erase and start again', true).then((ok) => { if (ok) eraseSheet(); }) }, 'Forgot passcode?'))));
   }
   function endedScreen() {
     return h('div', { class: 'lock' }, hero('Access ended'),
       h('div', { class: 'lock-body' },
         h('div', { class: 'lock-card' },
           h('p', null, 'Your access to The Snack Tab ended on ' + niceDate(S.settings.accessUntil) + '.'),
-          h('p', { class: 'small' }, 'You can still save a backup of your records before you go.'),
-          h('button', { class: 'btn primary wide', onclick: exportBackup }, 'Back up my records'),
+          shared() ? h('p', { class: 'small' }, 'Ask the owner if you need more time.') : h('p', { class: 'small' }, 'You can still save a backup of your records before you go.'),
+          shared() ? h('button', { class: 'btn primary wide', onclick: () => { wipeLocal(); render(true); } }, 'Sign out of this phone')
+            : h('button', { class: 'btn primary wide', onclick: exportBackup }, 'Back up my records'),
           h('button', { class: 'btn wide', onclick: lockNow }, 'Lock'))));
   }
   function setupScreen() {
@@ -951,6 +1265,10 @@
         h('div', { class: 'lock-card' },
           h('p', { class: 'small' }, 'Set up your lock. You’ll need both your mobile number and passcode to open the app. Everything stays on this phone, encrypted.'),
           field('Access code', code), field('Mobile number', num), field('Create a passcode', pass), field('Confirm passcode', pass2), err, btn),
+        h('div', { class: 'lock-card' },
+          h('p', { class: 'small' }, 'Someone added you to their shared tracker?'),
+          h('button', { class: 'btn primary wide', onclick: () => joinSheet(false) }, 'Join with an invite code'),
+          h('button', { class: 'btn wide', onclick: signInSheet }, 'Sign in to a shared tracker')),
         h('div', { class: 'lock-links' }, h('button', { class: 'btn ghost', onclick: () => pickBackup(true) }, 'Restore from a backup file'))));
   }
 
@@ -964,10 +1282,13 @@
       if (pendingReload) { saveChain.then(() => location.reload()); }
     } else {
       if (S && hiddenAt && Date.now() - hiddenAt >= S.settings.autoLock * 60000) lockNow();
-      else if (S) keepSession();
+      else if (S) { keepSession(); syncNow(); }
       if (reg) reg.update().catch(() => {});
     }
   });
+  // Pull other people's changes every 10 s while the app is open and unlocked.
+  setInterval(() => { if (shared() && !document.hidden) { syncNow(); if (pendingRender) safeRender(); } }, 10000);
+  window.addEventListener('online', () => syncNow());
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js').then((r) => { reg = r; }).catch(() => {});
@@ -978,5 +1299,5 @@
     });
   }
 
-  resumeSession().catch(() => {}).then(() => { render(true); if (S) { keepSession(); backupReminder(); } });
+  resumeSession().catch(() => {}).then(() => { render(true); if (S) { keepSession(); backupReminder(); syncNow(); } });
 })();
