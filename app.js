@@ -2,7 +2,7 @@
 /* The Snack Tab — kept on this phone, encrypted with the mobile number + passcode.
    A shared tracker also syncs with the Snack Tab server so several people use the same records. */
 (() => {
-  const VERSION = '3.0.0';
+  const VERSION = '3.0.1';
   const VAULT_KEY = 'stocktracker.vault.v1';
   const LOCK_KEY = 'stocktracker.lockout.v1';
   const SHARED_KEY = 'snacktab.shared';     // '1' when this phone's vault is a shared tracker (readable while locked)
@@ -977,13 +977,20 @@
   }
   function showInvite(name, phone, code) {
     const text = inviteText(name, phone, code);
+    const msg = h('textarea', { class: 'input invite-text', readOnly: true, rows: 9 }, text);
+    const copy = async () => {
+      try { await navigator.clipboard.writeText(text); toast('Copied. Paste it into a text to ' + name + '.'); return; } catch { /* fall back to selecting it */ }
+      msg.focus(); msg.select(); msg.setSelectionRange(0, text.length);
+      toast('Tap Copy on the highlighted message, or take a screenshot.');
+    };
     openSheet('Invite code for ' + name, (close) => h('div', { class: 'stack' },
       h('div', { class: 'invite-code' }, code),
-      h('p', { class: 'small' }, 'Send this to ' + name + '. They join with their mobile number (' + fmtPhone(phone) + ') and this code, then make their own passcode. It works once and lasts 14 days.'),
-      h('button', { class: 'btn primary wide', onclick: async () => {
-        if (navigator.share) { try { await navigator.share({ text }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
-        try { await navigator.clipboard.writeText(text); toast('Copied. Paste it into a message.'); } catch { toast('Couldn’t copy. Write the code down instead.'); }
-      } }, 'Send instructions'),
+      h('p', { class: 'small' }, name + ' joins with their mobile number (' + fmtPhone(phone) + ') and this code, then makes their own passcode. It works once and lasts 14 days. If the buttons don’t work, take a screenshot of this screen and send that.'),
+      navigator.share ? h('button', { class: 'btn primary wide', onclick: async () => {
+        try { await navigator.share({ text }); } catch (e) { if (!e || e.name !== 'AbortError') copy(); }
+      } }, 'Send to ' + name + '…') : null,
+      h('button', { class: 'btn wide' + (navigator.share ? '' : ' primary'), onclick: copy }, 'Copy message'),
+      msg,
       h('button', { class: 'btn wide ghost', onclick: close }, 'Done')));
   }
   async function peopleSheet() {
