@@ -2,7 +2,7 @@
 /* The Snack Tab — kept on this phone, encrypted with the mobile number + passcode.
    A shared tracker also syncs with the Snack Tab server so several people use the same records. */
 (() => {
-  const VERSION = '3.0.1';
+  const VERSION = '3.0.2';
   const VAULT_KEY = 'stocktracker.vault.v1';
   const LOCK_KEY = 'stocktracker.lockout.v1';
   const SHARED_KEY = 'snacktab.shared';     // '1' when this phone's vault is a shared tracker (readable while locked)
@@ -973,7 +973,7 @@
   }
   const fmtPhone = (p) => String(p).replace(/^(\d{4})(\d{3})(\d+)$/, '$1 $2 $3');
   function inviteText(name, phone, code) {
-    return 'Hi ' + name + ', you can now use The Snack Tab.\n\n1. Open ' + APP_URL + ' in Safari on your iPhone.\n2. Tap Share → Add to Home Screen, then open it from your Home Screen.\n3. Tap “Join with an invite code”.\n   Mobile: ' + fmtPhone(phone) + '\n   Invite code: ' + code + '\n\nThe code works once and lasts 14 days.';
+    return 'Hi ' + name + ', you can now use The Snack Tab.\n\n1. Open ' + APP_URL + ' in Safari on your iPhone.\n2. Tap Share → Add to Home Screen, then open it from your Home Screen.\n3. Tap “Join with an invite code”.\n   Mobile: ' + fmtPhone(phone) + '\n   Invite code: ' + code + '\n\nThe code works once and lasts 30 days.';
   }
   function showInvite(name, phone, code) {
     const text = inviteText(name, phone, code);
@@ -985,7 +985,7 @@
     };
     openSheet('Invite code for ' + name, (close) => h('div', { class: 'stack' },
       h('div', { class: 'invite-code' }, code),
-      h('p', { class: 'small' }, name + ' joins with their mobile number (' + fmtPhone(phone) + ') and this code, then makes their own passcode. It works once and lasts 14 days. If the buttons don’t work, take a screenshot of this screen and send that.'),
+      h('p', { class: 'small' }, name + ' joins with their mobile number (' + fmtPhone(phone) + ') and this code, then makes their own passcode. It works once and lasts 30 days. If the buttons don’t work, take a screenshot of this screen and send that.'),
       navigator.share ? h('button', { class: 'btn primary wide', onclick: async () => {
         try { await navigator.share({ text }); } catch (e) { if (!e || e.name !== 'AbortError') copy(); }
       } }, 'Send to ' + name + '…') : null,

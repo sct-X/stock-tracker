@@ -9,7 +9,7 @@ const scrypt = promisify(scryptCb);
 const ORIGINS = new Set(['https://sct-x.github.io', 'http://localhost:8765', 'http://127.0.0.1:8765']);
 // sha256('snacktab|' + owner code): the same owner code that sets up a phone-only copy.
 const OWNER_CODE_HASH = '567d8d488b5439c8f38ce0de95444e33b506df3f1f91264a43f7eb3149d8ec9c';
-const INVITE_DAYS = 14;
+const INVITE_DAYS = 30;
 const KINDS = new Set(['drink', 'tab', 'entry']);
 
 class Fail extends Error { constructor(status, code, msg, extra) { super(msg); Object.assign(this, { status, code, extra }); } }
